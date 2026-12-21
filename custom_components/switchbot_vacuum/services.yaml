@@ -1,3 +1,78 @@
+set_s20_room_plan:
+  name: "Set S20 room plan"
+  description: "Change saved Custom settings for one room without starting cleaning. Other rooms and maps are preserved."
+  target:
+    entity:
+      domain: vacuum
+      integration: switchbot_vacuum
+  fields:
+    map_id:
+      name: "Map ID"
+      description: "Copy the current map_id attribute from the S20 map camera."
+      required: true
+      selector:
+        text:
+    room:
+      name: "Room"
+      description: "Use a unique room name or a room ID from the vacuum's rooms attribute."
+      required: true
+      selector:
+        text:
+    mode:
+      name: "Cleaning mode"
+      selector:
+        select:
+          options:
+            - label: "Vacuum"
+              value: "sweep"
+            - label: "Vac and Mop"
+              value: "sweep_mop"
+            - label: "Vac then Mop"
+              value: "first_sweep_then_mop"
+    fan_level:
+      name: "Suction"
+      description: "Quiet 1, Standard 2, Strong 3, Max 4."
+      selector:
+        number:
+          min: 1
+          max: 4
+          step: 1
+    water_level:
+      name: "Mopping water level"
+      description: "Moist 1, Wet 2."
+      selector:
+        number:
+          min: 1
+          max: 2
+          step: 1
+    times:
+      name: "Cleaning passes"
+      selector:
+        number:
+          min: 1
+          max: 2
+          step: 1
+
+set_s20_cleaning_order:
+  name: "Set S20 cleaning order"
+  description: "Save the order of every room on the current map, preserving all per-room settings and other maps."
+  target:
+    entity:
+      domain: vacuum
+      integration: switchbot_vacuum
+  fields:
+    map_id:
+      name: "Map ID"
+      required: true
+      selector:
+        text:
+    rooms:
+      name: "Rooms in cleaning order"
+      description: "Include every room exactly once, using unique names or room IDs."
+      required: true
+      selector:
+        object:
+
 add_dark_carpet:
   name: "Add Combo dark carpet"
   description: "Create a persistent Dark carpet rectangle on the current docked Combo map."
@@ -555,3 +630,4 @@ update_light_carpet:
           max: 100
           step: 0.1
           mode: box
+

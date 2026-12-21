@@ -9,7 +9,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.core import HomeAssistant
 
-from .const import DEVICE_TYPE_K10_COMBO, DOMAIN
+from .const import DEVICE_TYPE_K10_COMBO, DEVICE_TYPE_S20, DOMAIN
 from .coordinator import SwitchBotS10Coordinator
 
 PLATFORMS: list[Platform] = [Platform.VACUUM, Platform.SENSOR, Platform.BINARY_SENSOR,
@@ -39,7 +39,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, coordinator.async_stop_combo_routes)
         )
     platforms = [Platform.VACUUM, Platform.SENSOR, Platform.BINARY_SENSOR, Platform.CAMERA, Platform.SELECT] if entry.data.get("device_type") == DEVICE_TYPE_K10_COMBO else PLATFORMS
+    if entry.data.get("device_type") == DEVICE_TYPE_S20:
+        platforms = [Platform.VACUUM, Platform.SENSOR, Platform.CAMERA, Platform.SELECT, Platform.SWITCH, Platform.NUMBER]
     await hass.config_entries.async_forward_entry_setups(entry, platforms)
+
 
     return True
 
@@ -47,6 +50,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
     platforms = [Platform.VACUUM, Platform.SENSOR, Platform.BINARY_SENSOR, Platform.CAMERA, Platform.SELECT] if entry.data.get("device_type") == DEVICE_TYPE_K10_COMBO else PLATFORMS
+    if entry.data.get("device_type") == DEVICE_TYPE_S20:
+        platforms = [Platform.VACUUM, Platform.SENSOR, Platform.CAMERA, Platform.SELECT, Platform.SWITCH, Platform.NUMBER]
     if unload_ok := await hass.config_entries.async_unload_platforms(entry, platforms):
         coordinator = hass.data[DOMAIN][entry.entry_id]
         if entry.data.get("device_type") == DEVICE_TYPE_K10_COMBO:

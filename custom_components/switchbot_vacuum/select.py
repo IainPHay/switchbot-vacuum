@@ -9,10 +9,11 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DEVICE_TYPE_K10, DEVICE_TYPE_K10_COMBO, DOMAIN
-from .coordinator import SwitchBotS10Coordinator
+from .const import DEVICE_TYPE_K10, DEVICE_TYPE_K10_COMBO, DEVICE_TYPE_S20, DOMAIN
 from .combo_settings import COMBO_PASSES, COMBO_SUCTION
+from .coordinator import SwitchBotS10Coordinator
 from .k10_api import WONDER
+from .s20 import CARPET_BEHAVIOURS, MODES, PROP_CARPET_BEHAVIOUR, WATER
 
 
 async def async_setup_entry(
@@ -23,6 +24,17 @@ async def async_setup_entry(
         async_add_entities([
             SwitchBotComboSetting(coordinator, "fan_level", "Suction", COMBO_SUCTION),
             SwitchBotComboSetting(coordinator, "times", "Cleaning passes", COMBO_PASSES),
+        ])
+        return
+    if entry.data.get("device_type") == DEVICE_TYPE_S20:
+        async_add_entities([
+            SwitchBotS20Setting(coordinator, "fan_level", "Suction", {
+                "Quiet": 1, "Standard": 2, "Strong": 3, "Max": 4,
+            }),
+            SwitchBotS20Setting(coordinator, "type", "Cleaning mode", MODES),
+            SwitchBotS20Setting(coordinator, "water_level", "Mopping water level", WATER),
+            SwitchBotS20Setting(coordinator, "times", "Cleaning passes", {"1": 1, "2": 2}),
+            SwitchBotS20CarpetBehaviour(coordinator),
         ])
         return
     if entry.data.get("device_type") == DEVICE_TYPE_K10 and (
@@ -55,6 +67,56 @@ class SwitchBotComboSetting(CoordinatorEntity[SwitchBotS10Coordinator], SelectEn
         if option not in self._values:
             raise HomeAssistantError("Select an available Combo setting")
         await self.coordinator.async_combo_set_settings({self._field: self._values[option]})
+
+
+class SwitchBotS20Setting(CoordinatorEntity[SwitchBotS10Coordinator], SelectEntity):
+    """Change one S20 setting without starting a cleaning task."""
+
+    _attr_has_entity_name = True
+
+    def __init__(self, coordinator: SwitchBotS10Coordinator, field: str, name: str, options: dict) -> None:
+        super().__init__(coordinator)
+        self._field, self._values = field, options
+        self._attr_name = name
+        self._attr_options = list(options)
+        self._attr_unique_id = f"{coordinator.device_mac}_s20_{field}"
+        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, coordinator.device_mac)})
+
+    @property
+    def current_option(self) -> str | None:
+        mode = self.coordinator.data.get("clean_mode")
+        return next((name for name, value in self._values.items() if isinstance(mode, dict)
+                     and mode.get(self._field) == value), None)
+
+    async def async_select_option(self, option: str) -> None:
+        if option not in self._values:
+            raise HomeAssistantError("Select an available S20 setting")
+        await self.coordinator.async_s20_set_settings({self._field: self._values[option]})
+
+
+class SwitchBotS20CarpetBehaviour(CoordinatorEntity[SwitchBotS10Coordinator], SelectEntity):
+    """Choose the S20's observed Adapt or Avoid carpet behaviour."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Carpet behaviour"
+    _attr_options = list(CARPET_BEHAVIOURS)
+
+    def __init__(self, coordinator: SwitchBotS10Coordinator) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{coordinator.device_mac}_s20_carpet_behaviour"
+        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, coordinator.device_mac)})
+
+    @property
+    def current_option(self) -> str | None:
+        value = self.coordinator.data.get("carpet_behaviour")
+        if type(value) is not int:
+            return None
+        return next((name for name, code in CARPET_BEHAVIOURS.items() if code == value), None)
+
+    async def async_select_option(self, option: str) -> None:
+        if option not in CARPET_BEHAVIOURS:
+            raise HomeAssistantError("Choose Adapt to carpets or Avoid carpets")
+        await self.coordinator.async_s20_set_carpet_setting(PROP_CARPET_BEHAVIOUR, CARPET_BEHAVIOURS[option])
 
 
 class SwitchBotCleaningMode(CoordinatorEntity[SwitchBotS10Coordinator], SelectEntity):

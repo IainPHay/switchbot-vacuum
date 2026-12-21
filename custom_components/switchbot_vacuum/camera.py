@@ -1,4 +1,4 @@
-"""Saved map camera for the SwitchBot K10+ Pro Combo."""
+"""Saved map camera for supported SwitchBot vacuums."""
 from __future__ import annotations
 
 from homeassistant.components.camera import Camera
@@ -15,7 +15,7 @@ from .coordinator import SwitchBotS10Coordinator
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
-    """Set up the Combo map camera."""
+    """Set up the saved map camera."""
     async_add_entities([SwitchBotComboMap(hass.data[DOMAIN][entry.entry_id])])
 
 

@@ -18,7 +18,7 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DEVICE_TYPE_K10, DEVICE_TYPE_K10PRO, DEVICE_TYPE_K10_COMBO, DOMAIN, ERROR_CODES, WORK_STATUS_FAULT
+from .const import DEVICE_TYPE_K10, DEVICE_TYPE_K10PRO, DEVICE_TYPE_K10_COMBO, DEVICE_TYPE_S20, DOMAIN, ERROR_CODES, WORK_STATUS_FAULT
 from .coordinator import SwitchBotS10Coordinator
 from .combo_private import combo_error_type
 
@@ -82,6 +82,9 @@ async def async_setup_entry(
     device_type = entry.data.get("device_type", "")
 
     entities: list[SensorEntity] = [SwitchBotVacuumBattery(coordinator)]
+    if device_type == DEVICE_TYPE_S20:
+        async_add_entities(entities)
+        return
     if device_type == DEVICE_TYPE_K10_COMBO:
         entities.append(SwitchBotComboError(coordinator))
     else:

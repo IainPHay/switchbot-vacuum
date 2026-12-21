@@ -36,6 +36,8 @@ from .combo_private import (
 )
 from .combo_routes import latest_combo_report, valid_poses
 from .k10_api import CLEAN_MODES, WONDER, K10Api, K10ProtocolError, room_names
+from .s20_map import s20_map_location
+from .s20 import PROP_CARPET_BEHAVIOUR, PROP_CARPET_MODE, PROP_VOICE_VOLUME, update_mode, update_plan, validate_carpet_property
 
 from .const import (
     API_AUTH_HOST,
@@ -50,10 +52,12 @@ from .const import (
     DEVICE_TYPE_K10,
     DEVICE_TYPE_K10PRO,
     DEVICE_TYPE_K10_COMBO,
+    DEVICE_TYPE_S20,
     SUPPORTED_DEVICE_TYPES,
     DOMAIN,
     K10_WORK_STATUS_STANDBY,
     PROP_AWS_CREDS,
+    PROP_AWS_REGION,
     PROP_BATTERY,
     PROP_CLEAN_MODE,
     PROP_CLEAN_SUMMARY,
@@ -100,7 +104,7 @@ def _status_code_for_log(value: Any) -> int | str:
 class SwitchBotS10Coordinator(DataUpdateCoordinator):
     """Manage fetching data from SwitchBot Vacuum API."""
 
-    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry | None) -> None:
         """Initialize."""
         self.entry = entry
         self.access_token: str | None = None
@@ -111,7 +115,7 @@ class SwitchBotS10Coordinator(DataUpdateCoordinator):
         self.user_id: str | None = None
         self._uuid: str = str(uuid.uuid4())
         self._token_expiry: float = 0
-        cached = entry.options.get(CONF_CACHED_ROOMS, {})
+        cached = entry.options.get(CONF_CACHED_ROOMS, {}) if entry is not None else {}
         self._rooms: dict[str, str] = self._validated_rooms(cached)
         self._last_room_refresh: float = 0
         self._k10_api: K10Api | None = None
@@ -119,6 +123,8 @@ class SwitchBotS10Coordinator(DataUpdateCoordinator):
         self._combo_status: dict[str, Any] = {}
         self._combo_status_time: float = float('-inf')
         self._combo_room_refresh_running = False
+        self._s20_next_map_refresh = 0.0
+        self._s20_command_lock = asyncio.Lock()
         self._combo_room_lock = asyncio.Lock()
         self._combo_start_lock = asyncio.Lock()
         self._combo_map_edit_lock = asyncio.Lock()
@@ -319,6 +325,133 @@ class SwitchBotS10Coordinator(DataUpdateCoordinator):
                 timeout=aiohttp.ClientTimeout(total=API_TIMEOUT),
             ) as resp:
                 return await resp.json()
+
+    async def _send_s20_command(self, function_id: int, params: dict) -> None:
+        """Send once and expose only a safe failure message."""
+        try:
+            result = await self.async_send_command(function_id, params)
+        except (aiohttp.ClientError, TimeoutError):
+            raise HomeAssistantError("S20 command outcome is unknown. Check the app before retrying") from None
+        if not isinstance(result, dict) or result.get("resultCode") != 100:
+            raise HomeAssistantError("The S20 rejected the command")
+
+    def _require_s20(self) -> None:
+        if self.entry.data.get("device_type") != DEVICE_TYPE_S20:
+            raise HomeAssistantError("This action requires an S20")
+
+    async def async_s20_control(self, action: str) -> None:
+        """Use the start, pause, resume and dock requests verified on the S20."""
+        self._require_s20()
+        async with self._s20_command_lock:
+            await self._ensure_token()
+            props = await self.async_get_properties([PROP_ONLINE, PROP_WORK_STATUS, PROP_CLEAN_MODE])
+            status = props.get(PROP_WORK_STATUS)
+            if props.get(PROP_ONLINE) is not True:
+                raise HomeAssistantError("The S20 is offline")
+            if action == "start" and status == 11:
+                function_id, params = 1009, {"0": "resume"}
+            elif action == "start" and status == 2:
+                try:
+                    mode = update_mode(props.get(PROP_CLEAN_MODE), {})
+                except ValueError as exc:
+                    raise HomeAssistantError(str(exc)) from None
+                function_id, params = 1001, {"0": "clean_all", "1": {"force_order": False, "mode": mode}}
+            elif action == "pause" and status == 9:
+                function_id, params = 1009, {"0": "pause"}
+            elif action == "dock" and status in (9, 11):
+                function_id, params = 1022, {}
+            elif (action == "pause" and status == 11) or (action == "dock" and status in (2, 15)):
+                return
+            else:
+                raise HomeAssistantError("This action is unavailable in the current S20 state")
+            await self._send_s20_command(function_id, params)
+        await self.async_request_refresh()
+
+    async def _verify_s20_property(self, property_id: int, expected: Any) -> None:
+        """Allow a short readback delay without resending the write."""
+        for attempt in range(3):
+            if attempt:
+                await asyncio.sleep(1)
+            props = await self.async_get_properties([property_id])
+            if type(props.get(property_id)) is type(expected) and props.get(property_id) == expected:
+                return
+        raise HomeAssistantError("S20 update was sent but could not be verified. Refresh before retrying")
+
+    async def async_s20_set_settings(self, changes: dict) -> None:
+        """Update global settings while preserving all untouched mode fields."""
+        self._require_s20()
+        async with self._s20_command_lock:
+            await self._ensure_token()
+            props = await self.async_get_properties([PROP_CLEAN_MODE])
+            current = props.get(PROP_CLEAN_MODE)
+            try:
+                proposed = update_mode(current, changes)
+            except ValueError as exc:
+                raise HomeAssistantError(str(exc)) from None
+            if proposed != current:
+                await self._send_s20_command(1043, {"0": proposed})
+                await self._verify_s20_property(PROP_CLEAN_MODE, proposed)
+        await self.async_request_refresh()
+
+    async def async_s20_set_plan(self, map_id: str, *, room_id: str | None = None,
+                                 changes: dict | None = None, order: list[str] | None = None) -> None:
+        """Save room settings or order with a timestamp and verify both maps."""
+        self._require_s20()
+        async with self._s20_command_lock:
+            await self._ensure_token()
+            props = await self.async_get_properties([PROP_MAP_INFO, PROP_ROOM_PLANS])
+            if not isinstance(props.get(PROP_MAP_INFO), dict) or props[PROP_MAP_INFO].get("mapID") != map_id:
+                raise HomeAssistantError("The selected S20 map changed. Refresh before saving")
+            current = props.get(PROP_ROOM_PLANS)
+            try:
+                proposed = update_plan(current, map_id, room_id=room_id, changes=changes, order=order)
+            except ValueError as exc:
+                raise HomeAssistantError(str(exc)) from None
+            if proposed == current:
+                return
+            fresh = await self.async_get_properties([PROP_MAP_INFO, PROP_ROOM_PLANS])
+            if fresh != props:
+                raise HomeAssistantError("The S20 plan changed. Refresh before saving")
+            try:
+                await self._combo_route_request("device/v1/shadow/set", {
+                    "timestamp": int(time.time() * 1000), "property": {str(PROP_ROOM_PLANS): proposed}
+                }, expected=100)
+            except (aiohttp.ClientError, TimeoutError, ValueError):
+                raise HomeAssistantError("S20 plan save outcome is unknown. Refresh before retrying") from None
+            await self._verify_s20_property(PROP_ROOM_PLANS, proposed)
+        await self.async_request_refresh()
+
+    async def async_s20_set_carpet_setting(self, property_id: int, value: Any) -> None:
+        """Save one verified carpet property and check its stored value."""
+        self._require_s20()
+        try:
+            validate_carpet_property(property_id, value)
+        except ValueError as exc:
+            raise HomeAssistantError(str(exc)) from None
+        await self._async_s20_set_shadow_property(property_id, value)
+
+    async def async_s20_set_volume(self, volume: int) -> None:
+        """Set the observed integer voice-volume range without changing language."""
+        if type(volume) is not int or not 0 <= volume <= 100:
+            raise HomeAssistantError("Select a whole-number volume from 0 to 100")
+        await self._async_s20_set_shadow_property(PROP_VOICE_VOLUME, volume)
+
+    async def _async_s20_set_shadow_property(self, property_id: int, value: Any) -> None:
+        """Write an internally validated setting once and verify its stored value."""
+        self._require_s20()
+        async with self._s20_command_lock:
+            await self._ensure_token()
+            props = await self.async_get_properties([property_id])
+            if type(props.get(property_id)) is type(value) and props[property_id] == value:
+                return
+            try:
+                await self._combo_route_request("device/v1/shadow/set", {
+                    "timestamp": int(time.time() * 1000), "property": {str(property_id): value}
+                }, expected=100)
+            except (aiohttp.ClientError, TimeoutError, ValueError):
+                raise HomeAssistantError("S20 setting update outcome is unknown. Refresh before retrying") from None
+            await self._verify_s20_property(property_id, value)
+        await self.async_request_refresh()
 
     async def _get_product_key(self) -> str:
         """Return product_key from config entry or re-discover it."""
@@ -984,6 +1117,9 @@ class SwitchBotS10Coordinator(DataUpdateCoordinator):
 
     async def async_refresh_rooms(self) -> None:
         """Refresh rooms — branches per device type."""
+        if self.entry.data.get("device_type") == DEVICE_TYPE_S20:
+            await self.async_refresh_s20_map()
+            return
         if self._is_k10_combo():
             await self.async_refresh_combo_rooms()
             return
@@ -1060,19 +1196,57 @@ class SwitchBotS10Coordinator(DataUpdateCoordinator):
         except Exception as exc:
             _LOGGER.warning("Failed to parse map zip: %s", exc)
 
+    async def async_refresh_s20_map(self) -> None:
+        """Read the S20 shadow and render its saved map with the shared renderer."""
+        async with self._combo_room_lock:
+            try:
+                await self._ensure_token()
+                props = await self.async_get_properties(
+                    [PROP_S3_BUCKET, PROP_AWS_REGION, PROP_MAP_INFO]
+                )
+                if props.get(PROP_MAP_INFO) is None:
+                    self._s20_next_map_refresh = time.monotonic() + 60
+                    return
+                # Shadow property 1130 can retain expired credentials. The app
+                # requests a fresh policy when opening the map.
+                policy = await self._combo_route_request("sweeper/v1/task/getPolicy", expected=100)
+                if not isinstance(policy, dict):
+                    raise ValueError("Invalid storage policy")
+                props[PROP_AWS_CREDS] = policy
+                if policy.get("awsRegion"):
+                    props[PROP_AWS_REGION] = policy["awsRegion"]
+                location = s20_map_location(props)
+                if location is None:
+                    self._s20_next_map_refresh = time.monotonic() + 60
+                    return
+                rooms, image, frame, map_id = await self.hass.async_add_executor_job(
+                    download_combo_map, *location
+                )
+                if image is None or frame is None:
+                    raise ValueError("Map rendering failed")
+                self._set_rooms(rooms)
+                self.combo_map_image = image
+                self._combo_frame, self._combo_map_id = frame, map_id
+                self._last_room_refresh = time.time()
+                self._s20_next_map_refresh = time.monotonic() + 300
+            except Exception as exc:
+                # Never log signed URLs, storage credentials or response bodies.
+                self._s20_next_map_refresh = time.monotonic() + 60
+                _LOGGER.warning("S20 map refresh failed (%s)", type(exc).__name__)
+
     async def _background_room_refresh(self) -> None:
         """Refresh rooms in the background so it doesn't block coordinator updates."""
         try:
             await self.async_refresh_rooms()
-            if self.data is not None and (self._rooms or self._is_k10_combo()):
+            if self.data is not None and (self._rooms or self._is_k10_combo()
+                                         or self.entry.data.get("device_type") == DEVICE_TYPE_S20):
                 self.async_set_updated_data(self.data | {"rooms": self._rooms})
                 if self._is_k10_combo():
                     self._schedule_combo_route(self.data.get("work_status"))
         except Exception:
             _LOGGER.debug("Background room refresh failed", exc_info=True)
         finally:
-            if self._is_k10_combo():
-                self._combo_room_refresh_running = False
+            self._combo_room_refresh_running = False
 
     @property
     def rooms(self) -> dict[str, str]:
@@ -1213,6 +1387,29 @@ class SwitchBotS10Coordinator(DataUpdateCoordinator):
         if not self.device_mac:
             self.device_mac = self.entry.data.get(CONF_DEVICE_MAC)
 
+        if self.entry.data.get("device_type") == DEVICE_TYPE_S20:
+            props = await self.async_get_properties(
+                [PROP_ONLINE, PROP_BATTERY, PROP_WORK_STATUS, PROP_CLEAN_MODE,
+                 PROP_CARPET_MODE, PROP_CARPET_BEHAVIOUR, PROP_VOICE_VOLUME]
+            )
+            if time.monotonic() >= self._s20_next_map_refresh and not self._combo_room_refresh_running:
+                self._combo_room_refresh_running = True
+                self.hass.async_create_task(self._background_room_refresh())
+            battery = props.get(PROP_BATTERY)
+            return {
+                "online": props.get(PROP_ONLINE),
+                "battery": battery if type(battery) is int and 0 <= battery <= 100 else None,
+                "work_status": props.get(PROP_WORK_STATUS),
+                "clean_mode": props.get(PROP_CLEAN_MODE) or {},
+                "carpet_mode": props.get(PROP_CARPET_MODE) if type(props.get(PROP_CARPET_MODE)) is bool else None,
+                "carpet_behaviour": props.get(PROP_CARPET_BEHAVIOUR)
+                if type(props.get(PROP_CARPET_BEHAVIOUR)) is int and props[PROP_CARPET_BEHAVIOUR] in (0, 1) else None,
+                "voice_volume": props.get(PROP_VOICE_VOLUME)
+                if type(props.get(PROP_VOICE_VOLUME)) is int and 0 <= props[PROP_VOICE_VOLUME] <= 100 else None,
+                "rooms": self._rooms,
+                "firmware": "",
+            }
+
         if self._is_k10_combo():
             return await self._async_update_data_combo()
         if self._is_k10():
@@ -1236,3 +1433,5 @@ class SwitchBotS10Coordinator(DataUpdateCoordinator):
             "firmware": props.get(PROP_FIRMWARE, ""),
             "rooms": self._rooms,
         }
+
+

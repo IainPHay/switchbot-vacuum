@@ -28,6 +28,7 @@ from .const import (
     DEVICE_TYPE_K10PRO,
     DEVICE_TYPE_K10_COMBO,
     DEVICE_TYPE_S10,
+    DEVICE_TYPE_S20,
     DEVICE_TYPE_TO_MODEL,
     DOMAIN,
     FAN_SPEED_LIST,
@@ -50,6 +51,7 @@ from .combo_settings import COMBO_SUCTION
 from .combo_private import room_clean_parameters
 from .coordinator import SwitchBotS10Coordinator
 from .k10_api import K10ProtocolError
+from .s20 import FANS, MODES
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -102,9 +104,29 @@ async def async_setup_entry(
 ) -> None:
     """Set up vacuum entity."""
     coordinator: SwitchBotS10Coordinator = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities([SwitchBotS10Vacuum(coordinator)])
+    entity = (
+        SwitchBotS20Vacuum(coordinator)
+        if coordinator.entry.data.get("device_type") == DEVICE_TYPE_S20
+        else SwitchBotS10Vacuum(coordinator)
+    )
+    async_add_entities([entity])
 
     platform = entity_platform.async_get_current_platform()
+    if coordinator.entry.data.get("device_type") == DEVICE_TYPE_S20:
+        platform.async_register_entity_service(
+            "set_s20_room_plan",
+            {vol.Required("map_id"): str, vol.Required("room"): str,
+             vol.Optional("mode"): vol.In(list(MODES.values())),
+             vol.Optional("fan_level"): vol.All(vol.Coerce(int), vol.Range(min=1, max=4)),
+             vol.Optional("water_level"): vol.All(vol.Coerce(int), vol.Range(min=1, max=2)),
+             vol.Optional("times"): vol.All(vol.Coerce(int), vol.Range(min=1, max=2))},
+            "async_set_s20_room_plan",
+        )
+        platform.async_register_entity_service(
+            "set_s20_cleaning_order",
+            {vol.Required("map_id"): str, vol.Required("rooms"): vol.All([str], vol.Length(min=1))},
+            "async_set_s20_cleaning_order",
+        )
 
     platform.async_register_entity_service(
         "clean_rooms",
@@ -228,6 +250,88 @@ async def async_setup_entry(
         {},
         "async_force_refresh",
     )
+
+
+class SwitchBotS20Vacuum(CoordinatorEntity[SwitchBotS10Coordinator], StateVacuumEntity):
+    """S20 controls backed by model-specific hardware observations."""
+
+    _attr_supported_features = (VacuumEntityFeature.STATE | VacuumEntityFeature.START
+                                | VacuumEntityFeature.PAUSE | VacuumEntityFeature.RETURN_HOME
+                                | VacuumEntityFeature.FAN_SPEED)
+    _attr_fan_speed_list = list(FANS)
+
+    def __init__(self, coordinator: SwitchBotS10Coordinator) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{coordinator.device_mac}_vacuum"
+        self._attr_name = coordinator.device_name or "SwitchBot S20"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, coordinator.device_mac)},
+            name=self._attr_name,
+            manufacturer="SwitchBot",
+            model=DEVICE_TYPE_TO_MODEL[DEVICE_TYPE_S20],
+        )
+
+    @property
+    def activity(self) -> VacuumActivity | None:
+        """Map states observed during the S20 hardware tests."""
+        return {2: VacuumActivity.DOCKED, 9: VacuumActivity.CLEANING,
+                11: VacuumActivity.PAUSED, 15: VacuumActivity.RETURNING}.get(
+            self.coordinator.data.get("work_status")
+        )
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Expose raw readings for model-specific verification."""
+        return {
+            "work_status": self.coordinator.data.get("work_status"),
+            "clean_mode": self.coordinator.data.get("clean_mode"),
+            "rooms": self.coordinator.rooms,
+        }
+
+    @property
+    def fan_speed(self) -> str | None:
+        mode = self.coordinator.data.get("clean_mode")
+        return next((name for name, value in FANS.items() if isinstance(mode, dict)
+                     and mode.get("fan_level") == value), None)
+
+    async def async_start(self) -> None:
+        """Start using fresh settings, or resume an existing paused clean."""
+        await self.coordinator.async_s20_control("start")
+
+    async def async_pause(self) -> None:
+        await self.coordinator.async_s20_control("pause")
+
+    async def async_return_to_base(self) -> None:
+        await self.coordinator.async_s20_control("dock")
+
+    async def async_set_fan_speed(self, fan_speed: str, **kwargs: Any) -> None:
+        if fan_speed not in FANS:
+            raise HomeAssistantError("Select quiet, standard, strong or max suction")
+        await self.coordinator.async_s20_set_settings({"fan_level": FANS[fan_speed]})
+
+    def _resolve_room(self, room: str) -> str:
+        rooms = self.coordinator.rooms
+        if room in rooms:
+            return room
+        matches = [key for key, name in rooms.items() if name.casefold() == room.casefold()]
+        if len(matches) != 1:
+            raise HomeAssistantError("Select a unique known room name or room ID")
+        return matches[0]
+
+    async def async_set_s20_room_plan(self, map_id: str, room: str, mode: str | None = None,
+                                     fan_level: int | None = None, water_level: int | None = None,
+                                     times: int | None = None) -> None:
+        changes = {key: value for key, value in {"type": mode, "fan_level": fan_level,
+                   "water_level": water_level, "times": times}.items() if value is not None}
+        await self.coordinator.async_s20_set_plan(map_id, room_id=self._resolve_room(room), changes=changes)
+
+    async def async_set_s20_cleaning_order(self, map_id: str, rooms: list[str]) -> None:
+        await self.coordinator.async_s20_set_plan(map_id, order=[self._resolve_room(room) for room in rooms])
+
+    async def async_force_refresh(self) -> None:
+        """Refresh the saved map and read-only status."""
+        await self.coordinator.async_refresh_s20_map()
+        await self.coordinator.async_request_refresh()
 
 
 class SwitchBotS10Vacuum(CoordinatorEntity[SwitchBotS10Coordinator], StateVacuumEntity):
@@ -689,3 +793,6 @@ class SwitchBotS10Vacuum(CoordinatorEntity[SwitchBotS10Coordinator], StateVacuum
         self._optimistic_update(K10_WORK_STATUS_CLEANING)
         # The immediate cloud read can still report the pre-start docked state.
         # Let the existing periodic coordinator poll observe the published status.
+
+
+
