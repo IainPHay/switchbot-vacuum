@@ -1,5 +1,8 @@
 # SwitchBot Vacuum for Home Assistant
 
+Experimental S20 development branch. See [S20 status and limits](S20-STATUS.md).
+S20 changes are separate from upstream Combo PR #19.
+
 Custom [HACS](https://hacs.xyz/) integration for SwitchBot robot vacuums (S10, K10+ and K10+ Pro Combo) in Home Assistant.
 
 ## Why this exists
@@ -17,6 +20,49 @@ The official [SwitchBot Cloud integration](https://www.home-assistant.io/integra
 - **Force refresh service** — manually re-download room data and device status on demand
 
 ## Model support
+
+### Experimental S20 support
+
+The S20 is discoverable using its observed cloud model ID. It reads battery,
+work status and cleaning settings. Charging, vacuuming, paused and returning
+have been observed on hardware and are displayed with their matching HA states. Other work statuses
+remain unknown until verified. Raw work status and cleaning settings are
+available as vacuum attributes for testing.
+
+The S20 saved map archive rendered successfully with the shared Combo renderer.
+The experimental integration exposes a map camera and caches room names across
+restarts. It refreshes the saved map every five minutes and supports the
+`force_refresh` service. Live position and routes remain unverified.
+
+The experimental S20 controls provide start/resume, pause, return to dock and
+four suction levels. Start resumes a paused task or starts a docked robot with
+its freshly read global settings. Cleaning mode, water level and passes have
+separate select entities. Changing settings preserves all other mode fields
+and does not start cleaning. The three observed modes are Vacuum, Vac and Mop,
+and Vac then Mop. Water options are Moist and Wet.
+
+The `set_s20_room_plan` action changes the saved Custom plan for one room by
+name or ID. Supply the current map camera's `map_id` and only the settings to
+change. `set_s20_cleaning_order` accepts the map ID and a `rooms` list containing
+every room exactly once in the desired order. Both actions preserve the other
+map plans and verify the complete stored property after saving. They do not
+start a Custom clean. Starting a Custom plan, room-specific cleaning, live
+routes, station functions and map editing need further S20 hardware testing.
+
+The S20 map, suction, mode, water, passes and saved room-plan/order actions have
+been checked through Home Assistant on one S20. Test changes were restored and
+read back from the cloud. S20 map downloads request fresh storage credentials
+each time, because the credentials cached in the device shadow can expire.
+Physical start/pause/resume/dock checks through HA remain pending. Their request
+forms and state mappings were observed in the app and during a separate direct
+start test. See S20-VERIFICATION.md for evidence and limitations.
+
+The next staged development update adds a Carpet mode switch and a Carpet
+behaviour selector with Adapt to carpets and Avoid carpets. Their property
+values were captured and read back on the S20. These additions await the next
+deployment and HA checks. The same staged update adds a 0-100 Voice volume
+number entity backed by captured writes and readback. Language selection is
+still under investigation, and native schedules are deferred.
 
 Available features depend on the vacuum model and region.
 
@@ -477,19 +523,5 @@ shared map interaction still need model-specific implementation and testing.
 
 ### Planned work
 
+- A Home Assistant dashboard editor for drawing and resizing carpet rectangles on the map, with a preview and explicit save or cancel. The current actions support numeric coordinates.
 - Investigate S20 support separately, starting with model-specific evidence for local BLE capabilities and assessing any additional cloud functionality.
-
-### Combo carpet editor and room persistence
-
-The optional [Combo carpet editor](COMBO-CARPET-EDITOR.md) provides a dashboard card for drawing, moving, resizing and removing carpet rectangles. The integration also retains discovered room names across Home Assistant restarts and refreshes them in the background.
-
-### Running the test suite
-
-Use Python 3.14 and an isolated virtual environment. From the repository root, install the test dependencies and run pytest.
-
-```sh
-python -m pip install -r requirements-test.txt
-python -m pytest -q
-```
-
-The suite uses Home Assistant's Python runtime with mocked cloud requests. It does not require a SwitchBot account or a running Home Assistant instance.
